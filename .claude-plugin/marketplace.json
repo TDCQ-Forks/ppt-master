@@ -13,12 +13,8 @@
   "plugins": [
     {
       "name": "ppt-master",
-      "source": {
-        "source": "git-subdir",
-        "url": "https://github.com/hugohe3/ppt-master.git",
-        "path": "skills"
-      },
-      "description": "Generate natively editable PPTX from PDF / DOCX / URL / Markdown — real DrawingML shapes, text boxes, charts, and animations. Note: run `pip install -r requirements.txt` inside the installed plugin directory for the Python post-processing scripts to work.",
+      "source": "./skills",
+      "description": "Generate natively editable PPTX (fork of hugohe3/ppt-master; icon sets trimmed to chunk-filled, phosphor-duotone, tabler-filled to fit the 5000-file plugin limit).",
       "author": {
         "name": "Hugo He",
         "email": "heyug3@gmail.com",
