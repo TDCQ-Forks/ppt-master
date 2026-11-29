@@ -1,0 +1,43 @@
+name: Sync upstream
+
+# Daily: bring in the original author's changes, keep this fork's Claude marketplace edits.
+on:
+  schedule:
+    - cron: "23 19 * * *"   # 03:23 Beijing time
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM: hugohe3/ppt-master
+      PRUNE: "skills/ppt-master/templates/icons/tabler-outline skills/ppt-master/templates/icons/simple-icons skills/ppt-master/templates/sounds"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Squash-merge upstream
+        run: |
+          set -u
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch -q upstream main
+          git merge --squash --no-commit upstream/main || true
+          # paths this fork deliberately removed stay removed
+          for p in $PRUNE; do git rm -r -q -f --ignore-unmatch -- "$p"; rm -rf -- "$p"; done
+          # never take upstream workflow changes (GITHUB_TOKEN may not push them)
+          git restore --source=HEAD --staged --worktree -- .github/workflows 2>/dev/null || true
+          git clean -fdq -- .github/workflows || true
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "::error::Conflict with upstream, needs manual resolution:"
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+          if git diff --cached --quiet; then echo "Already up to date"; exit 0; fi
+          git commit -q -m "Sync with upstream ${UPSTREAM}@$(git rev-parse --short upstream/main)"
+          git push origin HEAD:main
+          echo "Synced to ${UPSTREAM}@$(git rev-parse --short upstream/main)"
