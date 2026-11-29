@@ -1,9 +1,9 @@
 name: Sync upstream
 
-# Daily: bring in the original author's changes, keep this fork's Claude marketplace edits.
+# Every 3 days: bring in the original author's changes, keep this fork's Claude marketplace edits.
 on:
   schedule:
-    - cron: "23 19 * * *"   # 03:23 Beijing time
+    - cron: "23 19 */3 * *"   # every 3 days, 03:23 Beijing time
   workflow_dispatch:
 
 permissions:
