@@ -1,6 +1,11 @@
 name: Sync upstream
 
-# Every 3 days: bring in the original author's changes, keep this fork's Claude marketplace edits.
+# Every 3 days: rebuild this fork as "upstream as-is + this fork's own changes".
+# Nothing is merged, so upstream edits can never conflict with this fork:
+#   OVERLAY  paths are copied back from this fork (e.g. the Claude marketplace manifest)
+#   RENAME   from:to pairs are re-applied
+#   PRUNE    paths stay removed (e.g. to stay under Claude's 5000-file limit)
+# .github/workflows always stays as this fork has it.
 on:
   schedule:
     - cron: "23 19 */3 * *"   # every 3 days, 03:23 Beijing time
@@ -14,30 +19,46 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UPSTREAM: hugohe3/ppt-master
+      UPSTREAM_BRANCH: main
+      OVERLAY: ".claude-plugin"
+      RENAME: ""
       PRUNE: "skills/ppt-master/templates/icons/tabler-outline skills/ppt-master/templates/icons/simple-icons skills/ppt-master/templates/sounds"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Squash-merge upstream
+      - name: Rebuild from upstream
         run: |
-          set -u
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream "https://github.com/${UPSTREAM}.git"
-          git fetch -q upstream main
-          git merge --squash --no-commit upstream/main || true
+          git remote add upstream "https://github.com/${UPSTREAM}.git" 2>/dev/null || git remote set-url upstream "https://github.com/${UPSTREAM}.git"
+          git fetch -q upstream "${UPSTREAM_BRANCH}"
+          FORK=$(git rev-parse HEAD)
+          UP=$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")
+          # start from upstream's tree as-is: nothing is merged, so nothing can conflict
+          git checkout -q --detach "upstream/${UPSTREAM_BRANCH}"
+          # re-apply this fork's renames (from:to)
+          for pair in ${RENAME}; do
+            from="${pair%%:*}"; to="${pair#*:}"
+            if [ -e "$from" ]; then
+              git rm -r -q -f --ignore-unmatch -- "$to"; rm -rf -- "$to"
+              mkdir -p "$(dirname "$to")"
+              git mv -- "$from" "$to"
+            fi
+          done
           # paths this fork deliberately removed stay removed
-          for p in $PRUNE; do git rm -r -q -f --ignore-unmatch -- "$p"; rm -rf -- "$p"; done
-          # never take upstream workflow changes (GITHUB_TOKEN may not push them)
-          git restore --source=HEAD --staged --worktree -- .github/workflows 2>/dev/null || true
-          git clean -fdq -- .github/workflows || true
-          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
-            echo "::error::Conflict with upstream, needs manual resolution:"
-            git diff --name-only --diff-filter=U
-            exit 1
+          for p in ${PRUNE}; do git rm -r -q -f --ignore-unmatch -- "$p"; rm -rf -- "$p"; done
+          # this fork's own files, and its workflows (GITHUB_TOKEN may not push workflow changes), come from the fork
+          for p in ${OVERLAY} .github/workflows; do
+            git rm -r -q -f --ignore-unmatch -- "$p"; rm -rf -- "$p"
+            if git cat-file -e "${FORK}:${p}" 2>/dev/null; then git checkout -q "$FORK" -- "$p"; fi
+          done
+          TREE=$(git write-tree)
+          if [ "$TREE" = "$(git rev-parse "${FORK}^{tree}")" ]; then
+            echo "Already up to date with ${UPSTREAM}@${UP}"; exit 0
           fi
-          if git diff --cached --quiet; then echo "Already up to date"; exit 0; fi
-          git commit -q -m "Sync with upstream ${UPSTREAM}@$(git rev-parse --short upstream/main)"
-          git push origin HEAD:main
-          echo "Synced to ${UPSTREAM}@$(git rev-parse --short upstream/main)"
+          COMMIT=$(git commit-tree "$TREE" -p "$FORK" -m "Sync with upstream ${UPSTREAM}@${UP}")
+          echo "COMMIT=$COMMIT"
+          git push origin "${COMMIT}:refs/heads/main"
+          echo "Synced to ${UPSTREAM}@${UP}"
