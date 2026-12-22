@@ -1,17 +1,12 @@
-> Machine metadata and validation details: [`svg-contract.md`](../scripts/docs/svg-contract.md) §1.4–§1.5. Full 187-name preset list: [`preset-shape-vocabulary.md`](./preset-shape-vocabulary.md) (resident with the core).
+> Machine metadata and validation details: [`svg-contract.md`](../scripts/docs/svg-contract.md) §1.4–§1.5. Full 187-name preset list: [`preset-shape-vocabulary.md`](./preset-shape-vocabulary.md) (on demand in Generate).
 
 # Native Shape Authoring Reference
 
-Author editable DrawingML presets and PowerPoint-style Boolean contours. For allowed preset generators and atom integrity follow [`shared-standards-core.md`](./shared-standards-core.md) §1.5.
+Author editable DrawingML presets and PowerPoint-style Boolean contours. For allowed preset generators and atom integrity follow [`shared-standards-core.md`](./shared-standards-core.md) §1.5; for contour selection by visual role see [`executor-base.md`](./executor-base.md) §1.3.
 
-**Contour examples** — For selection by visual role see [`executor-base.md`](./executor-base.md) §3.0.
-- **Cards & shaped photo `<clipPath>`**: `snip1Rect`, `snip2DiagRect`, `snip2SameRect`, `round2SameRect`, `round2DiagRect`, `snipRoundRect`
-- **Process & tiers**: `homePlate` + `chevron`, `notchedRightArrow`, `curvedRightArrow`, `trapezoid`, `parallelogram`, `pentagon`, `hexagon`
-- **Gauges & callouts**: `blockArc`, `donut`, `circularArrow`, `foldedCorner`, `wedgeRoundRectCallout`, `accentCallout2`, `bracketPair`, `bracePair`, `halfFrame`
+## 1. Inline Preset Shorthand (Raw SVG) and Fragment Helpers
 
-## 1. Inline Preset Shorthand (Default) and Fragment Helpers
-
-**Inline shorthand (Generate default)** — Write empty elements in `svg_output/*.svg`. Live Preview renders them immediately. Give drawn shapes visible paint. Omit a shape ID for automatic naming. Connector presets infer their object kind and need a stroke.
+**Inline shorthand (raw-SVG authoring; flat Generate decks default to `g.preset()` / `g.connector()` in `svg_slide.py`)** — Write empty elements in `svg_output/*.svg`. Live Preview renders them immediately. Give drawn shapes visible paint. Omit a shape ID for automatic naming. Connector presets infer their object kind and need a stroke.
 
 ```xml
 <g id="stage" data-pptx-preset="homePlate" data-pptx-frame="80 200 240 72" fill="#2563EB"/>
@@ -29,7 +24,7 @@ Author editable DrawingML presets and PowerPoint-style Boolean contours. For all
 </g>
 ```
 
-**Expansion** — For Generate follow [`executor-base.md`](./executor-base.md) §3, including the optional label preflight. For Create Template or Edit Native PPTX pass explicit SVG files or directories to `preset_shape_svg.py expand`, or insert rendered fragments directly.
+**Expansion** — For Generate follow [`executor-base.md`](./executor-base.md) §3. For Create Template or Edit Native PPTX pass explicit SVG files or directories to `preset_shape_svg.py expand`, or insert rendered fragments directly.
 
 **DrawingML text layout reference** — `expand --json` reports `text_rect_px` for newly expanded shapes only. In a fragment, `Draft.preset()` returns the same `(x, y, w, h)` bounds, e.g. `d.preset("homePlate", 80, 200, 240, 72, fill="#2563EB")`. Missing or nonfinite rectangles and nonpositive widths or heights yield `null` / `None`.
 
@@ -39,16 +34,7 @@ Use `data-pptx-frame` for `<g>`. A `<rect>` or `<clipPath>` may instead use `x`/
 
 **Ordering** — Expand presets before reading SVG operands or stamping SVG-first chart/table fallbacks. For JSON Boolean operands use `"type":"preset"` directly. Keep presets outside `icons/`, `<symbol>` and local `<use>` targets.
 
-**Direct fragment helpers** — Use `render` / `render-batch` for immediate expanded markup. Pass JSON to `--input -` on stdin.
-
-```bash
-python3 "${SKILL_DIR}/scripts/preset_shape_svg.py" describe <preset> --frame X Y W H --compact
-python3 "${SKILL_DIR}/scripts/preset_shape_svg.py" render <preset> \
-  --id <id> --frame X Y W H --fill "<paint>" --adjust "NAME=FORMULA" --rotate <degrees>
-python3 "${SKILL_DIR}/scripts/preset_shape_svg.py" render-batch --input -
-python3 "${SKILL_DIR}/scripts/preset_shape_svg.py" render <preset> \
-  --id <id> --frame X Y W H --as-clip-path
-```
+**Direct fragment helpers** — `preset_shape_svg.py describe <preset> --frame X Y W H --compact`, `render <preset> --id <id> --frame X Y W H` (pass visible paint for shapes, or `--as-clip-path` for clips), and `render-batch --input -` (`<subcmd> --help` for full CLI flags).
 
 **Preset adjustments** — Use `describe --compact` for guide names and default units. Pass the target `--frame` and optional `--rotate` for `text_rectangle_px` and connection sites. Repeat `--adjust` as needed. Supply raw integers, DrawingML `val` formulas, or unclamped human units (`<num>deg` × 60000, `<num>%` × 1000). Render at the target dimensions to preserve aspect-sensitive geometry.
 
@@ -85,15 +71,7 @@ python3 "${SKILL_DIR}/scripts/preset_shape_svg.py" render <preset> \
 | Direct output | `shape_boolean_svg.py render-spec --input -` takes one spec with `id`, an array or a `shared`/`items` wrapper |
 | Existing SVG | `shape_boolean_svg.py render - --operation subtract --source body --source cutout --id result` (§6) |
 
-| Operand `type` | Geometry |
-|---|---|
-| `rect` | `frame` or `x`, `y`, `width`, `height`. Optional `rx`, `ry` |
-| `circle` / `ellipse` | `cx`, `cy` and `r` or `rx`, `ry` |
-| `polygon` / `path` | `points` / `d` |
-| `preset` | `preset`, `frame`, optional `adjustments` including `deg`/`%` |
-| `text` | `text`, `x`, `y`, `font_size`, `font_family`, `font_weight` |
-
-**Operand transforms** — Use either `rotate` or `transform`. Rotation uses the geometry center or the `text` anchor `(x,y)`. Boolean `text` operands require resolvable horizontal LTR glyphs (pass `--font-dir` or item `font_dirs` when needed) and also accept `font_style`, `text_anchor`, and `letter_spacing`. Reserve glyph operands for actual cutouts or silhouettes. Keep semantic copy as editable `<text>`. Never run Booleans on mirror/preserve source structure.
+**Operands** (`shape_boolean_svg.py describe` shows full operand shapes): `rect` (`frame` or `x/y/width/height`, optional `rx/ry`), `circle`/`ellipse`, `polygon`/`path`, `preset` (`preset`, `frame`, optional `adjustments` with `deg`/`%`), and `text` (`text`, `x`, `y`, `font_size`, `font_family`, `font_weight`). Use either `rotate` (auto-pivots around the geometry center or `text` anchor `(x,y)`) or `transform` (standard SVG coordinates). Boolean `text` operands require resolvable horizontal LTR glyphs (pass `--font-dir` or item `font_dirs` when needed) and accept `font_style`, `text_anchor`, and `letter_spacing`; reserve them for actual cutouts or silhouettes and keep semantic copy as editable `<text>`. Never run Booleans on mirror/preserve source structure.
 
 ### 2.1 Shared Cutter
 
@@ -132,7 +110,7 @@ python3 "${SKILL_DIR}/scripts/preset_shape_svg.py" render <preset> \
 | Shape text | Stays outside atomic preset fragments as editable sibling `<text>` |
 | Open strokes | For an unfilled `arc` or connector, add `--marker-start "url(#tip)"` or `--marker-end "url(#tip)"`. Define the marker in page `<defs>` per [`shared-standards-core.md`](./shared-standards-core.md) §1.1. |
 | Gradient / pattern / dash | Supported directly on `preset_shape_svg.py` (solid/gradient/pattern fill; solid/gradient/dash stroke); exports as native `a:gradFill`, `a:pattFill`, and line dashes |
-| Shadows & glows | Pass one page-defined filter via `--filter-id` (shape presets only, [`svg-effects.md`](./svg-effects.md) §6.4) |
+| Shadows & glows | Pass one page-defined filter via `--filter-id` (shape presets and validated compact connectors, [`svg-effects.md`](./svg-effects.md) §6.4) |
 | Booleans in PPTX | Export as editable `a:custGeom` (discarding operand history); keep siblings independent when separate editing or Morphing matters |
 
 ## 6. Boolean Materialization Contract

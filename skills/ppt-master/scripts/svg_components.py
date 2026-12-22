@@ -57,14 +57,16 @@ _MANIFEST = "svg_components.json"
 _PARAMS = COMPONENT_ATTR + "-params"
 _EXPANDED = COMPONENT_ATTR + "-expanded"
 _INPUTS = {COMPONENT_ATTR, _PARAMS, COMPONENT_ATTR + "-x", COMPONENT_ATTR + "-y"}
-_TAGS = {"g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "tspan"}
+_SHAPE_NAME = "data-pptx-shape-name"
+_SHAPE_TAGS = {"g", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path"}
+_TAGS = _SHAPE_TAGS | {"text", "tspan"}
 _CHILDREN = {
     "svg": {"defs", "g"},
     "g": (_TAGS - {"tspan"}) | {"defs"},
     "text": {"tspan"}, "tspan": {"tspan"},
     "defs": {"linearGradient", "radialGradient", "clipPath"},
     "linearGradient": {"stop"}, "radialGradient": {"stop"},
-    "clipPath": _TAGS - {"g", "text", "tspan"},
+    "clipPath": _SHAPE_TAGS - {"g"},
 }
 _SLOT_RE = re.compile(r"\{\{([\w.-]+)\}\}|\{\{|\}\}")
 _URL_RE = re.compile(r"""url\(\s*(['"]?)#([^)'"\s]+)\1\s*\)""", re.IGNORECASE)
@@ -172,7 +174,6 @@ _PRESET_ATOM_ATTRS = frozenset({
     "data-pptx-prst",
     "data-pptx-frame",
     "data-pptx-object",
-    "data-pptx-shape-name",
 })
 
 
@@ -198,7 +199,9 @@ def _validate_fragment(name, root):
         for child in node:
             if child.tag not in _CHILDREN.get(node.tag, ()):
                 raise ValueError(f"{name}: invalid <{child.tag}> inside <{node.tag}>")
-        for attr in node.attrib:
+        for attr, value in node.items():
+            if attr == _SHAPE_NAME and node.tag in _SHAPE_TAGS and value.strip():
+                continue
             if _is_preset_atom_attr(node, attr, node in preset_children):
                 continue
             if (attr.lower().startswith(("on", "data-pptx-", "{"))
@@ -210,7 +213,12 @@ def _validate_fragment(name, root):
             raise ValueError(f"{name}: put text inside <text> or <tspan>")
 
 
-def _load_components(path):
+def _check_param_name(name, key):
+    if not isinstance(key, str) or not re.fullmatch(r"[\w.-]+", key) or key in {"x", "y"}:
+        raise ValueError(f"{name}: invalid or reserved parameter {key!r}")
+
+
+def _load_components(path, *, templates=True):
     reject_svg_symlinks(path)
     manifest = load_fragment_object(path.read_text(encoding="utf-8"))
     _check_object(manifest, {"components"}, _MANIFEST)
@@ -221,15 +229,15 @@ def _load_components(path):
         if not name.strip():
             raise ValueError(f"{_MANIFEST}: name each component")
         _check_object(spec, {"template", "file", "params", "x", "y"}, name)
-        spec["group"], spec["defs"] = _template(name, spec, path.parent)
+        if templates:
+            spec["group"], spec["defs"] = _template(name, spec, path.parent)
         for axis in ("x", "y"):
             _value(spec.get(axis, 0), "number", f"{name}.{axis}")
         params = spec.setdefault("params", {})
         if not isinstance(params, dict):
             raise ValueError(f"{name}.params: expected a parameter map")
         for key, field in params.items():
-            if not re.fullmatch(r"[\w.-]+", key) or key in {"x", "y"}:
-                raise ValueError(f"{name}: invalid or reserved parameter {key!r}")
+            _check_param_name(name, key)
             label = f"{name}.params.{key}"
             _check_object(field, {"type", "required", "default"}, label)
             kind = field.setdefault("type", "string")
@@ -253,18 +261,40 @@ def _position(stub, params, spec, axis):
     return format_coordinate(_value(value, "number", axis))
 
 
-def _render(stub, components):
-    name = stub.get(COMPONENT_ATTR)
+def _parameter_values(name, params, components):
     if name not in components:
         raise ValueError(f"Unknown component {name!r}. Define it in {_MANIFEST}.")
     spec = components[name]
-    params = load_fragment_object(stub.get(_PARAMS, "{}"))
     _check_object(params, spec["params"].keys() | {"x", "y"}, f"{name} parameters")
     values = {}
     for key, field in spec["params"].items():
         if key not in params and "default" not in field:
             raise ValueError(f"{name}: missing required parameter {key!r}")
         values[key] = _value(params.get(key, field.get("default")), field["type"], f"{name}.{key}")
+    return values
+
+
+def component_params_json(name: str, params: dict | None, project: Path | None) -> str | None:
+    """Validate an explicitly positioned instance, even before its fragment is written."""
+    supplied = {} if params is None else params
+    if not isinstance(supplied, dict):
+        raise ValueError(f"{name}: supply a parameter map")
+    for key, value in supplied.items():
+        _check_param_name(name, key)
+        if not isinstance(value, str):
+            _value(value, "number", f"{name}.{key}")
+    if project and (project / _MANIFEST).is_file():
+        _parameter_values(name, supplied, _load_components(project / _MANIFEST, templates=False))
+    if params is None:
+        return None
+    return json.dumps(params, ensure_ascii=False, separators=(",", ":"))
+
+
+def _render(stub, components):
+    name = stub.get(COMPONENT_ATTR)
+    params = load_fragment_object(stub.get(_PARAMS, "{}"))
+    values = _parameter_values(name, params, components)
+    spec = components[name]
 
     def substitute(match):
         key = match[1]
@@ -280,7 +310,10 @@ def _render(stub, components):
         if node.tail:
             node.tail = _SLOT_RE.sub(substitute, node.tail)
         for attr, value in node.items():
-            node.set(attr, _SLOT_RE.sub(substitute, value))
+            value = _SLOT_RE.sub(substitute, value)
+            if attr == _SHAPE_NAME and not value.strip():
+                raise ValueError(f"{name}: {_SHAPE_NAME} cannot be blank after substitution")
+            node.set(attr, value)
     x, y = (_position(stub, params, spec, axis) for axis in ("x", "y"))
     if (x, y) != ("0", "0"):
         group.set("transform", f"translate({x} {y}) {group.get('transform', '')}".rstrip())
@@ -414,7 +447,7 @@ def expand(path: Path) -> dict:
             raise ValueError(f"{page.name}: {exc}") from exc
         plans.append((page, original, result))
         total += len(stubs)
-    guarded_svg_batch(plans)
+    guarded_svg_batch(plans, sync_slide_hashes=True)
     return {"expanded": total, "changed": len(plans), "checked": len(pages)}
 
 

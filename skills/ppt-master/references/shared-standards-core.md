@@ -2,7 +2,7 @@
 
 Mandatory PowerPoint-physics and SVG contract for every SVG-authoring route. Machine-enforced grammar, accepted-but-warned spellings, and importer details live in [`svg-contract.md`](../scripts/docs/svg-contract.md); this file keeps the canonical authoring form and boundaries tools cannot enforce.
 
-**Conditional module routing**: Default and Quick Generate load modules via [`executor-base.md`](./executor-base.md). Other SVG routes (Create Template, Edit Native PPTX) load [`svg-effects.md`](./svg-effects.md) for advanced paint, effects, crop wrappers, transforms, or curves, [`native-data-interface.md`](./native-data-interface.md) for preset patterns or native chart/table metadata, and [`pptx-structure-interface.md`](./pptx-structure-interface.md) for Master/Layout/slot authoring.
+**Conditional module routing**: Both Generate modes load modules via [`executor-base.md`](./executor-base.md). Other SVG routes (Create Template, Edit Native PPTX) load [`svg-effects.md`](./svg-effects.md) for advanced paint, effects, crop wrappers, transforms, or curves, [`native-data-interface.md`](./native-data-interface.md) for preset patterns or native chart/table metadata, and [`pptx-structure-interface.md`](./pptx-structure-interface.md) for Master/Layout/slot authoring.
 
 **Fidelity labels**: `Native-stable` (exact DrawingML property/object), `Native-normalized` (editable DrawingML normalized to freeform/runs/simplified effect), `Approximate` (visual approximation; verify output), `Bake-required` (pre-render as PNG or rebuild with supported geometry).
 
@@ -17,7 +17,7 @@ Mandatory PowerPoint-physics and SVG contract for every SVG-authoring route. Mac
 - **Typography & symbols** (`—`, `–`, `©`, `®`, `→`, `·`, NBSP, CJK punctuation, emoji): write **raw Unicode characters** directly — never HTML named entities (`&mdash;`, `&nbsp;`, `&rarr;`, etc.).
 - **XML reserved characters** (`&`, `<`, `>`, `"`, `'`): escape with XML entities only (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`).
 - **Globally forbidden**: `mask`, `<style>`, `class`, external CSS, `<foreignObject>`, `textPath`, `@font-face`, `<animate*>` / `<set>`, `<script>` / event attributes, `<iframe>`.
-- **Inline `style` allowlist**: paint/line (`fill`, `stroke`, `stroke-width`, `stroke-dasharray`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `fill-opacity`, `stroke-opacity`, `vector-effect`), text (`font-family`, `font-size`, `font-weight`, `font-style`, `text-anchor`, `letter-spacing`, `text-decoration`), alpha/defs (`opacity`, `stop-color`, `stop-opacity`, `flood-color`, `flood-opacity`), supported geometry lengths (§2.1), and preview-only `shape-rendering`. Write `filter`, `clip-path`, `marker-start`/`marker-end`, and `<tspan baseline-shift="super|sub">` as direct XML attributes, never inline `style`.
+- **XML attributes first**: write visual properties as direct XML attributes; `filter`, `clip-path`, `marker-start`/`marker-end`, and `<tspan baseline-shift="super|sub">` must always be direct XML attributes (inline `style` allowlist: [`svg-contract.md`](../scripts/docs/svg-contract.md)).
 - **Ordinary paint & text**: solid paint uses uppercase `#RRGGBB`; `fill`/`stroke` may use `none` or local `url(#id)`. Text uses non-empty `font-family`, unitless positive `font-size`, `font-weight` (`normal` / `bold` / integer hundred), `font-style` (`normal` / `italic`), and `text-anchor` (`start` / `middle` / `end` on `<svg>`, `<g>`, or `<text>`, never `<tspan>`). Put shared typography on root `<svg>` (never root paint/effects) and shared group styles on the nearest `<g>`.
 
 ### 1.1 Line-end Markers (Conditional)
@@ -38,9 +38,9 @@ Reference local `<symbol>` (finite positive `viewBox`, instance `width`/`height`
 
 ### 1.5 Authored Native PowerPoint Presets (Conditional)
 
-Generate compact `<g data-pptx-authoring="preset">` atoms only through `preset_shape_svg.py`, `diagram_fragment_svg.py` or `Draft.preset()` in `svg_draft.py` ([`native-shape-authoring.md`](./native-shape-authoring.md) §1). Never hand-write or edit canonical metadata or registry paths, remove duplicate vertices, or add arbitrary attributes. Regenerate the atom for changes. Keep text outside it. For the component metadata allowlist see [`svg-contract.md`](../scripts/docs/svg-contract.md) §1.5.
+Generate compact `<g data-pptx-authoring="preset">` atoms only through `svg_slide.py` (`g.preset()`/`g.connector()`), `preset_shape_svg.py`, `diagram_fragment_svg.py`, or `Draft.preset()` in `svg_draft.py` ([`native-shape-authoring.md`](./native-shape-authoring.md) §1). Never hand-write or edit canonical metadata or registry paths, remove duplicate vertices, or add arbitrary attributes. Regenerate the atom for changes. Keep text outside it. For the component metadata allowlist see [`svg-contract.md`](../scripts/docs/svg-contract.md) §1.5.
 
-**Preset paint** — Use `none`, six-digit solid HEX, or local `url(#id)` paint references (gradients/patterns for fill, solid/gradient for stroke), optional opacity, `stroke-width`, strict project `stroke-dasharray`, cap, join, and one shape-only `--filter-id`. See [`svg-contract.md`](../scripts/docs/svg-contract.md) §1.5.
+**Preset paint** — Use `none`, six-digit solid HEX, or local `url(#id)` paint references (gradients/patterns for fill, solid/gradient for stroke), optional opacity, `stroke-width`, strict project `stroke-dasharray`, cap, join, and one local `--filter-id`. See [`svg-contract.md`](../scripts/docs/svg-contract.md) §1.5.
 
 ---
 
@@ -48,7 +48,7 @@ Generate compact `<g data-pptx-authoring="preset">` atoms only through `preset_s
 
 ### 2.1 Literal Geometry Lengths
 
-Use XML attributes as the standard form. Write coordinates, dimensions, radii, offsets, and `stroke-width` as finite unitless decimals in `viewBox` units. Keep sizes and radii non-negative. Inline `style` geometry on `<rect>`, `<circle>`, `<ellipse>`, `<image>`, `<svg>`, and `<use>` requires `px` for non-zero lengths. Keep `<line>` endpoints (`x1`, `y1`, `x2`, `y2`) in XML attributes. See [`svg-contract.md`](../scripts/docs/svg-contract.md) §2.1.
+Write coordinates, dimensions, radii, offsets, and `stroke-width` as finite unitless decimals in `viewBox` units via direct XML attributes (`≥ 0` for sizes/radii). Inline `style` geometry details: [`svg-contract.md`](../scripts/docs/svg-contract.md) §2.1.
 
 ### 2.2 Group Opacity Compatibility
 
@@ -58,7 +58,7 @@ Prefer per-element `fill-opacity` / `stroke-opacity` / `opacity`; `<g opacity>` 
 
 ## 3. Canvas Format Quick Reference
 
-Use the locked `viewBox="0 0 W H"` from [`canvas-formats.md`](canvas-formats.md) (Quick establishes it on P01); all pages share the exact `viewBox`, optional root `width`/`height` never override it, and root `<svg>` transforms are forbidden (`1 SVG px = 9,525 EMU`).
+Use the locked `viewBox="0 0 W H"` from [`canvas-formats.md`](canvas-formats.md) (Quick Mode establishes it on P01); all pages share the exact `viewBox`, optional root `width`/`height` never override it, and root `<svg>` transforms are forbidden (`1 SVG px = 9,525 EMU`).
 
 ---
 

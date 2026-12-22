@@ -21,6 +21,7 @@ import shlex
 import shutil
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -135,7 +136,26 @@ def _default_json_report_path(
     return base / report_name
 
 
-def _compact_receipt(report: dict, path: Path, args: argparse.Namespace) -> dict:
+def _receipt_warnings(
+    findings: list[dict], results: list[dict], all_dir: str | None,
+) -> Iterator[tuple[dict, str | None]]:
+    """Keep each file's diagnostics with its path, even when projects share basenames."""
+    for result in results:
+        page = result["file"]
+        if all_dir is not None:
+            project = Path(result["path"]).relative_to(all_dir).parts[0]
+            page = f"{project}/{page}"
+        for item in result["diagnostics"]:
+            if item["severity"] == "warning":
+                yield item, page
+    for item in findings:
+        if item["page"] is None and item["severity"] == "warning":
+            yield item, None
+
+
+def _compact_receipt(
+    report: dict, path: Path, args: argparse.Namespace, results: list[dict],
+) -> dict:
     """Group identical errors and retain only deck-level facts on success."""
     findings = report["diagnostics"]
     groups = Counter(
@@ -150,6 +170,27 @@ def _compact_receipt(report: dict, path: Path, args: argparse.Namespace) -> dict
         fix_cmd = shlex.join([sys.executable, str(script), *sys.argv[1:], *flags])
     categories = report["categories"]
     blocking = categories["blocking"]["count"]
+    warning_buckets: dict[tuple[str, str], dict[str, object]] = {}
+    # Inherited and source-import issues are separate from warning diagnostics.
+    for item, page in _receipt_warnings(findings, results, args.all):
+        key = (item["rule"], item["repair_kind"])
+        bucket = warning_buckets.setdefault(
+            key,
+            {
+                "rule": item["rule"],
+                "repair_kind": item["repair_kind"],
+                "count": 0,
+                "files": [],
+                "sample": item["message"],
+            },
+        )
+        bucket["count"] = int(bucket["count"]) + 1
+        if page and page not in bucket["files"]:
+            bucket["files"].append(page)
+    warning_summary = sorted(
+        warning_buckets.values(),
+        key=lambda entry: (-int(entry["count"]), str(entry["rule"])),
+    )
     carriers = {}
     for key, value in report["carrier_receipt"].items():
         if isinstance(value, dict):
@@ -164,6 +205,7 @@ def _compact_receipt(report: dict, path: Path, args: argparse.Namespace) -> dict
         "files_checked": report["summary"]["total"],
         "blocking_count": blocking,
         "warning_count": categories["introduced"]["count"],
+        "warning_summary": warning_summary,
         "blocking": [
             dict(file=file, rule=rule, message=message, fix_hint=hint, count=count)
             for (file, rule, message, hint), count in groups.items()
@@ -171,6 +213,7 @@ def _compact_receipt(report: dict, path: Path, args: argparse.Namespace) -> dict
         "mechanical_auto_count": mechanical,
         "mechanical_fix_cmd": fix_cmd,
         "carriers": carriers,
+        "typography": report["typography"],
     }
 
 
@@ -191,13 +234,17 @@ def print_usage() -> None:
     print("  python3 scripts/svg_quality_checker.py templates/decks/中国电信/templates --template-mode")
     print("\nOptions:")
     print("  --format <ppt169|ppt43|...>   Expected canvas format")
+    print("  --no-animations                Check only slide advance timings in animations.json")
+    print("  --animation-config <path>      Check the selected project animation sidecar")
     print("  --stage <early|first-page|page|final>")
     print("                                  early checks every authored SVG so far, each")
     print("                                  under the partial structure rules (the mid-roster")
     print("                                  gate); first-page checks only the first authored")
     print("                                  SVG; page checks only --page with the same partial")
     print("                                  structure rules; final (default) requires the")
-    print("                                  complete declared page roster.")
+    print("                                  complete page roster. With no outline, check")
+    print("                                  unique page numbers early and continuous")
+    print("                                  numbering within Page Count at the final gate.")
     print("  --page <basename|path>         Required with --stage page; must resolve under")
     print("                                  the target project's svg_output/ directory.")
     print("  --json                         Write the JSON report and keep the default text summary")
@@ -208,9 +255,9 @@ def print_usage() -> None:
     print("  --json-output <path>           Override the report path (extra copy with --receipt json)")
     print("  --export                       Write a plain-text quality report")
     print("  --output <path>                Override the plain-text report path")
-    print("  --quick-generate               Validate lockless Quick SVGs; infer flat or")
-    print("                                 structured output from the complete roster;")
-    print("                                  ignore design_spec.md and spec_lock.md.")
+    print("  --quick-generate               Validate Quick Mode SVGs. Ignore design_spec.md")
+    print("                                  and spec_lock.md. Infer flat or structured output")
+    print("                                  from the complete roster.")
     print("  --roundtrip                    Validate edited-text capacity on the resolved")
     print("                                  authoring-svg-flat/ output roster; uses")
     print("                                  page_plan.json when present and skips")
@@ -239,6 +286,9 @@ def _options() -> argparse.Namespace:
     parser.add_argument("--stage", choices=("early", "first-page", "page", "final"))
     parser.add_argument("--page")
     parser.add_argument("--format")
+    motion = parser.add_mutually_exclusive_group()
+    motion.add_argument("--no-animations", action="store_true")
+    motion.add_argument("--animation-config")
     parser.add_argument("--receipt", choices=("text", "json"), default="text")
     parser.add_argument("--json-output", type=Path)
     parser.add_argument("--output", type=Path, default=Path("svg_quality_report.txt"))
@@ -313,6 +363,8 @@ def main() -> None:
         template_mode=template_mode,
         quick_generate=quick_generate,
         canonical_authoring=canonical_authoring,
+        no_animations=args.no_animations,
+        animation_config=args.animation_config,
     )
 
     target = args.target if args.all is None else "--all"
@@ -358,7 +410,7 @@ def main() -> None:
         if args.json_output and args.json_output.resolve() != json_output.resolve():
             args.json_output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(json_output, args.json_output)
-        receipt = _compact_receipt(report, json_output, args)
+        receipt = _compact_receipt(report, json_output, args, checker.results)
         print(json.dumps(receipt, ensure_ascii=False, separators=(",", ":")))
         sys.exit(0 if receipt["ok"] else 1)
     sys.exit(1 if checker.summary["errors"] else 0)
@@ -377,6 +429,7 @@ def _check(
         projects = find_all_projects(base_dir)
 
         for project in projects:
+            checker.typography_prefix = f"{project.name}/"
             print(f"\n{'=' * 80}")
             print(f"Checking project: {project.name}")
             print("=" * 80)

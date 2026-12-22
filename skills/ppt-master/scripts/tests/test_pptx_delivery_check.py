@@ -16,6 +16,7 @@ Dependencies:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,11 +32,14 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from pptx_animations import create_sequence_timing_xml  # noqa: E402
 from pptx_delivery_check import audit_pptx_delivery, main  # noqa: E402
 from pptx_ooxml.ooxml import (  # noqa: E402
     CHART_CONTENT_TYPE,
     CT_NS,
+    MC_NS,
     NS,
+    P14_NS,
     REL_NS,
     SLIDE_CONTENT_TYPE,
     XLSX_CONTENT_TYPE,
@@ -53,6 +57,12 @@ _S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _XMLNS = " ".join(f'xmlns:{prefix}="{uri}"' for prefix, uri in NS.items())
 _START = '<a:stCxn id="6" idx="3"/>'
 _END = '<a:endCxn id="7" idx="6"/>'
+_PRESET = (
+    '<anim:par presentation:preset-id="ooo-entrance-fade-in" presentation:preset-class="entrance">'
+    '<anim:set smil:targetElement="id2"/><anim:transitionFilter smil:targetElement="id2" smil:type="fade"/>'
+    '</anim:par>'
+)
+_PAGE_FILTER = '<anim:par smil:begin="id1.begin"><anim:transitionFilter smil:type="fade"/></anim:par>'
 
 
 def _archive(parts: dict[str, str | bytes]) -> bytes:
@@ -61,6 +71,23 @@ def _archive(parts: dict[str, str | bytes]) -> bytes:
         for name, payload in parts.items():
             package.writestr(name, payload)
     return data.getvalue()
+
+
+def _odp(*pages: str) -> bytes:
+    # Impress writes page transitions as a shared page style and/or a targetless filter.
+    xml = f'''<office:document-content
+      xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+      xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+      xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+      xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+      xmlns:smil="urn:oasis:names:tc:opendocument:xmlns:smil-compatible:1.0"
+      xmlns:anim="urn:oasis:names:tc:opendocument:xmlns:animation:1.0">
+      <office:automatic-styles><style:style style:name="dp1" style:family="drawing-page">
+        <style:drawing-page-properties smil:type="fade" smil:subtype="crossfade"/>
+      </style:style></office:automatic-styles>
+      <office:body><office:presentation>{"".join(pages)}</office:presentation></office:body>
+    </office:document-content>'''
+    return _archive({"content.xml": xml})
 
 
 def _rels(*items: tuple[str, str, str]) -> str:
@@ -164,6 +191,8 @@ class DeliveryTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.deck = Path(folder.name) / "fixture.pptx"
         self.pdf = self.deck.with_suffix(".pdf")
+        self.odp = self.deck.with_suffix(".odp")
+        self.receipt = self.deck.parent / "preview" / "delivery_receipt.json"
         self.parts = _deck()
         self.deck.write_bytes(_archive(self.parts))
 
@@ -181,13 +210,16 @@ class DeliveryTests(unittest.TestCase):
 
     def _cli(self, *args: str, status: int = 0) -> dict:
         output = io.StringIO()
-        with redirect_stdout(output):
+        telemetry = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(telemetry):
             result = main([str(self.deck), *args])
         self.assertEqual(result, status, output.getvalue())
         if "--json" in args:
             self.assertEqual(len(output.getvalue().splitlines()), 1)
+            self.assertNotIn("Typography (pt):", telemetry.getvalue())
         else:
             self.assertIn('\n  "schema": ', output.getvalue())
+            self.assertEqual(telemetry.getvalue().count("Typography (pt):"), 1)
         return json.loads(output.getvalue())
 
     def test_valid_package_and_report_formats(self) -> None:
@@ -200,11 +232,180 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(report["motion"]["object_animations"]["timing_slides"], [1])
         self.assertNotIn("checks", report)
         compact = self._cli("--json")
+        self.assertEqual(compact["typography"], report["typography"])
+        self.assertEqual(report["typography"], {
+            "total_visible_chars": 7, "unresolved_chars": 7,
+            "p10_pt": None, "p50_pt": None, "p90_pt": None,
+            "pct_below_11pt": 0.0, "pct_below_12pt": 0.0, "smallest_slides": [],
+            "densest_slides": [{"slide": 1, "visible_chars": 7, "p50_pt": None}],
+        })
         self.assertEqual(compact["issues"], [])
         self.assertEqual((compact["blocking_count"], compact["warning_count"]), (0, 0))
         self.assertEqual(compact["checks"]["pdf"]["status"], "skipped")
         self.assertEqual(compact["checks"]["charts"]["status"], "passed")
         self.assertEqual(self.deck.read_bytes(), original)
+
+    def test_receipt_matches_both_cli_formats_and_replaces_a_previous_pass(self) -> None:
+        flag = ("--receipt-out", str(self.receipt))
+        summary = self._cli("--json")
+        self.assertEqual(self._cli("--json", *flag), summary)
+        raw = self.receipt.read_text(encoding="utf-8")
+        self.assertEqual(len(raw.splitlines()), 1)
+        data = json.loads(raw)
+        self.assertRegex(data.pop("checked_at"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$")
+        self.assertEqual(data, {
+            "schema_version": 1,
+            "pptx_path": str(self.deck.resolve()),
+            "pptx_sha256": hashlib.sha256(self.deck.read_bytes()).hexdigest(),
+            "pdf_sha256": None,
+            "odp_sha256": None,
+            "status": "passed",
+            "blocking_count": 0,
+            "warning_count": 0,
+            "pdf_checked": False,
+            "odp_checked": False,
+            "typography": summary["typography"],
+        })
+
+        self.deck.write_bytes(b"broken PPTX")
+        report = self._cli(status=1)
+        self.assertEqual(self._cli(*flag, status=1), report)
+        failed = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["blocking_count"], len(report["errors"]))
+        self.assertGreater(failed["blocking_count"], 0)
+        self.assertEqual(failed["pptx_sha256"], hashlib.sha256(b"broken PPTX").hexdigest())
+
+    def test_receipt_includes_checked_pdf_and_odp(self) -> None:
+        self._render("Revenue")
+        self.odp.write_bytes(_odp(f"<draw:page>{_PRESET}</draw:page>"))
+        self._cli("--pdf", str(self.pdf), "--odp", str(self.odp), "--receipt-out", str(self.receipt))
+        data = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(data["status"], "passed")
+        self.assertTrue(data["pdf_checked"])
+        self.assertTrue(data["odp_checked"])
+        self.assertEqual(data["pdf_sha256"], hashlib.sha256(self.pdf.read_bytes()).hexdigest())
+        self.assertEqual(data["odp_sha256"], hashlib.sha256(self.odp.read_bytes()).hexdigest())
+
+    def test_receipt_preserves_advisories_and_skipped_checks(self) -> None:
+        with patch.dict(sys.modules, {"pymupdf": None, "fitz": None}):
+            summary = self._cli("--json", "--pdf", str(self.pdf), "--receipt-out", str(self.receipt))
+        data = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(data["status"], "passed-with-advisories")
+        self.assertEqual(data["warning_count"], summary["warning_count"])
+        self.assertFalse(data["pdf_checked"])
+        self.assertIsNone(data["pdf_sha256"])
+
+    def test_receipt_cannot_overwrite_the_input_or_follow_a_symlink(self) -> None:
+        original = self.deck.read_bytes()
+        self._cli("--json", "--receipt-out", str(self.deck), status=1)
+        self.assertEqual(self.deck.read_bytes(), original)
+        target = self.deck.with_suffix(".json")
+        target.write_bytes(b"previous receipt")
+        self.receipt.parent.mkdir()
+        try:
+            self.receipt.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(f"Symlinks unavailable: {exc}")
+        self._cli("--json", "--receipt-out", str(self.receipt), status=1)
+        self.assertTrue(self.receipt.is_symlink())
+        self.assertEqual(target.read_bytes(), b"previous receipt")
+
+    def test_receipt_rejects_a_file_replaced_during_the_check(self) -> None:
+        def replace_after_check(*args, **kwargs):
+            report = audit_pptx_delivery(*args, **kwargs)
+            self.deck.write_bytes(b"unchecked replacement")
+            return report
+
+        with patch("pptx_delivery_check.audit_pptx_delivery", side_effect=replace_after_check):
+            self._cli("--json", "--receipt-out", str(self.receipt), status=1)
+        self.assertFalse(self.receipt.exists())
+
+    def test_typography_counts_visible_runs_and_table_cells_without_findings(self) -> None:
+        runs = '''<a:pPr><a:defRPr sz="1100"/></a:pPr>
+          <a:r><a:rPr sz="1099"/><a:t>A&#x301; B</a:t></a:r>
+          <a:r><a:rPr b="1"/><a:t>CD</a:t></a:r>
+          <a:r><a:rPr><a:noFill/></a:rPr><a:t>Hidden</a:t></a:r>
+          <a:r><a:rPr><a:solidFill><a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr>
+          </a:solidFill></a:rPr><a:t>Transparent</a:t></a:r>
+          <a:fld id="number"><a:t>123</a:t></a:fld>'''
+        shapes = '''<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="Table"/></p:nvGraphicFramePr>
+          <a:graphic><a:graphicData><a:tbl><a:tr>
+          <a:tc><a:txBody><a:lstStyle><a:defPPr><a:defRPr sz="1200"/></a:defPPr></a:lstStyle>
+          <a:p><a:r><a:t>XYZ</a:t></a:r></a:p></a:txBody></a:tc>
+          <a:tc><a:txBody><a:p><a:r><a:rPr sz="bad"/><a:t>?</a:t></a:r>
+          <a:endParaRPr sz="2000"/></a:p></a:txBody></a:tc>
+          </a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>
+          <p:grpSp><p:nvGrpSpPr><p:cNvPr id="5" name="Hidden" hidden="true"/></p:nvGrpSpPr>
+          <p:sp><p:nvSpPr><p:cNvPr id="6" name="Child"/></p:nvSpPr><p:txBody>
+          <a:p><a:r><a:t>Group</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>'''
+        self.parts[_SLIDE] = self.parts[_SLIDE].replace("<a:r><a:t>Revenue</a:t></a:r>", runs)
+        report = self._change(_SLIDE, "</p:spTree>", shapes + "</p:spTree>")
+        self.assertEqual(report["status"], "passed", report["errors"])
+        self.assertEqual(report["typography"], {
+            "total_visible_chars": 8, "unresolved_chars": 1,
+            "p10_pt": 11.0, "p50_pt": 11.0, "p90_pt": 12.0,
+            "pct_below_11pt": 28.6, "pct_below_12pt": 57.1,
+            "smallest_slides": [{"slide": 1, "p50_pt": 11.0, "pct_below_11pt": 28.6, "visible_chars": 8}],
+            "densest_slides": [{"slide": 1, "visible_chars": 8, "p50_pt": 11.0}],
+        })
+
+    def test_typography_follows_placeholder_chain_and_paragraph_level(self) -> None:
+        self.parts[_SLIDE_RELS] = _rels(
+            ("graph", "chart", "../charts/chart1.xml"), ("layout", "slideLayout", "../slideLayouts/layout.xml"),
+        )
+        self.parts["ppt/slideLayouts/_rels/layout.xml.rels"] = _rels(
+            ("master", "slideMaster", "../slideMasters/master.xml"),
+        )
+        self.parts["ppt/slideLayouts/layout.xml"] = f'''<p:sldLayout {_XMLNS}><p:cSld><p:spTree>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="7"/></p:nvPr></p:nvSpPr>
+          <p:txBody><a:lstStyle><a:lvl1pPr><a:defRPr sz="1000"/></a:lvl1pPr></a:lstStyle>
+          <a:p><a:r><a:t>Prompt</a:t></a:r></a:p></p:txBody></p:sp>
+          </p:spTree></p:cSld></p:sldLayout>'''
+        self.parts["ppt/slideMasters/master.xml"] = f'''<p:sldMaster {_XMLNS}><p:cSld><p:spTree>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+          <p:txBody><a:p><a:pPr lvl="1"><a:defRPr sz="1100"/></a:pPr></a:p></p:txBody></p:sp>
+          </p:spTree></p:cSld><p:txStyles>
+          <p:titleStyle><a:lvl1pPr><a:defRPr sz="3200"/></a:lvl1pPr></p:titleStyle>
+          <p:bodyStyle><a:lvl1pPr><a:defRPr sz="1800"/></a:lvl1pPr>
+          <a:lvl3pPr><a:defRPr sz="1200"/></a:lvl3pPr></p:bodyStyle>
+          <p:otherStyle><a:defPPr><a:defRPr sz="1400"/></a:defPPr></p:otherStyle>
+          </p:txStyles></p:sldMaster>'''
+        self.parts[_PRES] = self.parts[_PRES].replace(
+            "</p:presentation>", '<p:defaultTextStyle><a:defPPr><a:defRPr sz="1600"/></a:defPPr>'
+            '</p:defaultTextStyle></p:presentation>',
+        )
+        for placeholder, expected in (("", 14), ('<p:ph type="ctrTitle"/>', 32)):
+            with self.subTest(placeholder=placeholder):
+                report = self._change(_SLIDE, '<p:cNvSpPr/><p:nvPr/>', f'<p:cNvSpPr/><p:nvPr>{placeholder}</p:nvPr>')
+                self.assertEqual(report["typography"]["p50_pt"], expected)
+        self.parts[_SLIDE] = self.parts[_SLIDE].replace(
+            '<p:cNvSpPr/><p:nvPr/>', '<p:cNvSpPr/><p:nvPr><p:ph idx="7"/></p:nvPr>',
+        )
+        for level, expected in enumerate((10, 11, 12, 16, 20)):
+            with self.subTest(level=level):
+                body = (
+                    '<a:lstStyle><a:lvl5pPr><a:defRPr sz="2000"/></a:lvl5pPr></a:lstStyle>'
+                    f'<a:p><a:pPr lvl="{level}"/><a:r><a:t>Revenue</a:t></a:r></a:p>'
+                )
+                report = self._change(_SLIDE, '<a:p><a:r><a:t>Revenue</a:t></a:r></a:p>', body)
+                self.assertEqual(report["status"], "passed", report["errors"])
+                self.assertEqual(report["typography"]["total_visible_chars"], 7)
+                self.assertEqual(report["typography"]["p50_pt"], expected)
+
+    def test_hidden_slide_only_affects_existing_visibility_advisory(self) -> None:
+        report = self._change(_SLIDE, "<p:sld ", '<p:sld show="0" ')
+        self.assertEqual([item["code"] for item in report["advisories"]], ["hidden_slides"])
+        self.assertEqual(report["typography"]["total_visible_chars"], 0)
+        self.assertIsNone(report["typography"]["p50_pt"])
+
+    def test_unavailable_typography_does_not_interrupt_slide_inventory(self) -> None:
+        self._motion_deck(pages=2)
+        with patch("pptx_delivery_check.slide_typography", side_effect=ValueError("unreadable style")):
+            report = self._cli("--json")
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["typography"]["total_visible_chars"], 0)
+        self.assertEqual(report["status"], "passed")
 
     def test_read_only_deck_directory_uses_system_temp(self) -> None:
         # Deny extraction beside the deck even when tests run as root.
@@ -429,6 +630,174 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(summary["blocking_count"], 1)
         self.assertEqual(summary["checks"]["charts"]["blocking_count"], 1)
         self.assertEqual(summary["issues"][0]["severity"], "error")
+
+    def _motion_deck(self, *, targets: int = 1, effects: int = 1, clicks: bool = False, pages: int = 1) -> None:
+        parts = self.parts.copy()
+        ids = [2, *range(4, targets + 3)]
+        shapes = "".join(
+            f'<p:sp><p:nvSpPr><p:cNvPr id="{i}" name="Box"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+            '<p:spPr/></p:sp>' for i in ids[1:]
+        )
+        timing = create_sequence_timing_xml(
+            [(ids[i % targets], 0, "fade") for i in range(effects)],
+            trigger="on-click" if clicks else "with-previous",
+        )
+        slide = parts[_SLIDE].replace("</p:spTree>", shapes + "</p:spTree>")
+        parts[_SLIDE] = (
+            slide.partition("<p:timing>")[0] + "<p:transition><p:fade/></p:transition>"
+            + timing + slide.partition("</p:timing>")[2]
+        )
+        links = [("page", "slide", "slides/slide1.xml")]
+        for i in range(2, pages + 1):
+            name = f"ppt/slides/slide{i}.xml"
+            parts[name] = f'<p:sld {_XMLNS}><p:cSld><p:spTree/></p:cSld></p:sld>'
+            parts[_TYPES] = parts[_TYPES].replace(
+                "</Types>", f'<Override PartName="/{name}" ContentType="{SLIDE_CONTENT_TYPE}"/></Types>',
+            )
+            parts[_PRES] = parts[_PRES].replace(
+                "</p:sldIdLst>", f'<p:sldId id="{255 + i}" r:id="page{i}"/></p:sldIdLst>',
+            )
+            links.append((f"page{i}", "slide", f"slides/slide{i}.xml"))
+        parts["ppt/_rels/presentation.xml.rels"] = _rels(*links)
+        self.deck.write_bytes(_archive(parts))
+
+    def test_odp_match_and_optional_compact_status(self) -> None:
+        self._motion_deck()
+        self.assertNotIn("odp", self._cli("--json")["checks"])
+        self.assertNotIn("odp", self._cli())
+        xml = (
+            '<draw:page draw:style-name="dp1" draw:id="id1"><anim:par presentation:node-type="timing-root">'
+            f'{_PAGE_FILTER}<anim:seq>{_PRESET}</anim:seq></anim:par></draw:page>'
+        )
+        for page in (xml, xml.replace(_PAGE_FILTER, ""), xml.replace('draw:style-name="dp1"', "")):
+            with self.subTest(page=page):
+                data = _odp(page)
+                self.odp.write_bytes(data)
+                report = self._cli("--odp", str(self.odp))
+                self.assertEqual(report["status"], "passed")
+                odp = report["odp"]
+                self.assertEqual((odp["page_count"], odp["transition_count"], odp["animation_count"]), (1, 1, 1))
+                summary = self._cli("--odp", str(self.odp), "--json")
+                self.assertEqual(summary["checks"]["odp"]["status"], "passed")
+                self.assertEqual(self.odp.read_bytes(), data)
+
+    def test_odp_page_count_mismatch(self) -> None:
+        self.odp.write_bytes(_odp("<draw:page/>", "<draw:page/>"))
+        result = audit_pptx_delivery(self.deck, odp=self.odp)
+        self._blocked(result, "odp_page_count_mismatch")
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertEqual(result["odp"]["page_count"], 2)
+
+    def test_odp_timing_without_visual_effects(self) -> None:
+        original = self.parts[_SLIDE]
+        slide = (
+            original.partition("<p:timing>")[0] + '<p:transition advTm="2000"/>'
+            '<p:timing><p:tnLst><p:par><p:cTn id="1" nodeType="tmRoot"/></p:par></p:tnLst></p:timing>'
+            + original.partition("</p:timing>")[2]
+        )
+        self.deck.write_bytes(_archive({**self.parts, _SLIDE: slide}))
+        self.odp.write_bytes(_odp('<draw:page presentation:transition-type="automatic"/>'))
+        report = self._cli("--odp", str(self.odp))
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["motion"]["transitions"]["timed_advance_slides"], [1])
+        self.assertEqual(report["motion"]["object_animations"]["timing_slides"], [1])
+        self.assertEqual(report["odp"]["transition_count"], 0)
+        self.assertEqual(report["odp"]["animation_count"], 0)
+
+    def test_odp_dropped_motion_is_compared_per_page(self) -> None:
+        self._motion_deck(pages=2)
+        self.odp.write_bytes(_odp(
+            '<draw:page presentation:transition-type="automatic"><anim:par/></draw:page>',
+            f'<draw:page draw:style-name="dp1">{_PRESET}</draw:page>',
+        ))
+        summary = self._cli("--odp", str(self.odp), "--json", status=1)
+        self.assertEqual(summary["checks"]["odp"]["blocking_count"], 2)
+        self.assertEqual({item["code"] for item in summary["issues"]},
+                         {"odp_transition_dropped", "odp_animation_dropped"})
+        for item in summary["issues"]:
+            self.assertEqual(item["slides"], [1])
+
+    def test_odp_page_and_shape_filters_are_distinct(self) -> None:
+        self._motion_deck()
+        for child, code in (
+            (_PAGE_FILTER, "odp_animation_dropped"),
+            ('<anim:transitionFilter smil:type="fade" smil:targetElement="box"/>', "odp_transition_dropped"),
+            (_PRESET, "odp_transition_dropped"),
+        ):
+            with self.subTest(child=child):
+                self.odp.write_bytes(_odp(f"<draw:page>{child}</draw:page>"))
+                report = audit_pptx_delivery(self.deck, odp=str(self.odp))
+                self.assertEqual([item["code"] for item in report["errors"]], [code])
+
+    def test_odp_compound_animation_count_changes(self) -> None:
+        self._motion_deck(effects=3)
+        for count in (1, 2, 4):
+            with self.subTest(count=count):
+                page = f'<draw:page smil:transitionType="fade">{"<anim:animateMotion/>" * count}</draw:page>'
+                self.odp.write_bytes(_odp(page))
+                result = self._cli("--odp", str(self.odp))
+                self.assertEqual(result["odp"]["pptx_animation_count"], 3)
+                self.assertEqual(result["odp"]["animation_count"], count)
+                self.assertEqual([i["code"] for i in result["advisories"]],
+                                 ["odp_animation_count_reduced"] if count == 1 else [])
+
+    def test_odp_read_failure(self) -> None:
+        for data in (b"not a ZIP", _archive({}), _archive({"content.xml": "<bad"}),
+                     _archive({"content.xml": "<wrong/>"})):
+            with self.subTest(data=data):
+                self.odp.write_bytes(data)
+                self._blocked(audit_pptx_delivery(self.deck, odp=self.odp), "odp_read_failed")
+                summary = self._cli("--odp", str(self.odp), "--json", status=1)
+                self.assertEqual(summary["checks"]["odp"]["status"], "failed")
+
+    def test_click_overload_slide_and_deck_thresholds(self) -> None:
+        for pages, clicks, flagged in ((4, 8, False), (4, 9, True), (2, 5, False), (2, 6, True)):
+            with self.subTest(pages=pages, clicks=clicks):
+                self._motion_deck(effects=clicks, clicks=True, pages=pages)
+                report = self._cli()
+                metrics = report["motion"]["object_animations"]
+                self.assertEqual(metrics["total_clicks"], clicks)
+                self.assertEqual(metrics["total_targets"], 1)
+                if flagged:
+                    self.assertEqual(report["status"], "passed-with-advisories")
+                    finding, = report["advisories"]
+                    self.assertEqual(finding["code"], "animation_click_overload")
+                    self.assertEqual((finding["slides"], finding["total_clicks"]), ([1], clicks))
+                else:
+                    self.assertEqual(report["status"], "passed")
+
+    def test_animation_metrics_use_one_timing_branch(self) -> None:
+        timing = create_sequence_timing_xml([(2, 0, "fade")] * 2, trigger="on-click")
+        alternate = (
+            f'<mc:AlternateContent xmlns:mc="{MC_NS}" xmlns:p14="{P14_NS}">'
+            f'<mc:Choice Requires="p14">{timing}</mc:Choice><mc:Fallback>{timing}</mc:Fallback>'
+            '</mc:AlternateContent>'
+        )
+        original = self.parts[_SLIDE]
+        slide = original.partition("<p:timing>")[0] + alternate + original.partition("</p:timing>")[2]
+        self.deck.write_bytes(_archive({**self.parts, _SLIDE: slide}))
+        report = self._cli()
+        self.assertEqual(report["status"], "passed")
+        metrics = report["motion"]["object_animations"]
+        self.assertEqual((metrics["effect_count"], metrics["total_clicks"], metrics["total_targets"]), (2, 2, 1))
+
+    def test_target_fragmentation_uses_distinct_targets(self) -> None:
+        for count in (30, 31):
+            with self.subTest(count=count):
+                self._motion_deck(targets=count, effects=2 * count)
+                report = self._cli()
+                metrics = report["motion"]["object_animations"]
+                self.assertEqual(metrics["total_targets"], count)
+                self.assertEqual(metrics["total_clicks"], 0)
+                self.assertEqual(metrics["per_slide"][0]["targets"], count)
+                if count == 30:
+                    self.assertEqual(report["status"], "passed")
+                else:
+                    summary = self._cli("--json")
+                    self.assertEqual(summary["checks"]["timing"]["warning_count"], 1)
+                    finding, = summary["issues"]
+                    self.assertEqual(finding["code"], "animation_target_fragmentation")
+                    self.assertEqual((finding["slides"], finding["total_targets"]), ([1], 31))
 
     def test_optional_pdf_dependency(self) -> None:
         with patch.dict(sys.modules, {"pymupdf": None, "fitz": None}):

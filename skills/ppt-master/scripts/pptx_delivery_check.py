@@ -3,11 +3,12 @@
 PPT Master - PPTX Delivery Check
 
 Inspect a finished PPTX without modifying it and report package integrity,
-delivery portability, media footprint, hidden slides, motion, native charts
-and optional rendered PDF text. See scripts/docs/svg-pipeline.md.
+delivery portability, media footprint, hidden slides, motion and native charts.
+Optionally compare rendered PDF text and ODP motion. See scripts/docs/svg-pipeline.md.
 
 Usage:
-    python3 scripts/pptx_delivery_check.py <presentation.pptx> [--json] [--pdf render.pdf]
+    python3 scripts/pptx_delivery_check.py <presentation.pptx> [--json] [--pdf render.pdf] [--odp render.odp]
+        [--receipt-out receipt.json]
 
 Examples:
     python3 scripts/pptx_delivery_check.py projects/demo/exports/demo.pptx
@@ -41,10 +42,13 @@ from console_encoding import configure_utf8_stdio  # noqa: E402
 configure_utf8_stdio()
 
 from beautify_identity import extract_identity  # noqa: E402
+from delivery_artifacts import file_sha256, utc_timestamp, write_atomic_json  # noqa: E402
 from pptx_delivery import compact_report, issue as _issue  # noqa: E402
+from pptx_delivery.odp import check_odp  # noqa: E402
 from pptx_delivery.parts import relationship_inventory, xml_and_font_inventory  # noqa: E402
 from pptx_delivery.pdf import check_pdf  # noqa: E402
-from pptx_ooxml.ooxml import XLSX_CONTENT_TYPE  # noqa: E402
+from pptx_delivery.slides import slide_typography  # noqa: E402
+from pptx_ooxml.ooxml import NS, XLSX_CONTENT_TYPE  # noqa: E402
 from pptx_ooxml.package import unused_slide_relationship_problems  # noqa: E402
 from pptx_ooxml.slideshow import custom_show_problems  # noqa: E402
 from pptx_opc_validation import (  # noqa: E402
@@ -52,6 +56,7 @@ from pptx_opc_validation import (  # noqa: E402
     verify_internal_relationships,
 )
 from pptx_animations import (  # noqa: E402
+    _select_supported_timing_branch,
     object_animation_fingerprint,
     read_slide_animation_sequence,
     validate_pptx_animation_package,
@@ -65,6 +70,7 @@ from pptx_transitions import (  # noqa: E402
     validate_slide_transition_xml,
 )
 from svg_to_pptx.drawingml.utils import PPT_SAFE_FONTS  # noqa: E402
+from typography_summary import format_typography, summarize_typography  # noqa: E402
 
 
 REPORT_SCHEMA = "ppt-master.pptx-delivery-check.v1"
@@ -113,6 +119,7 @@ def _empty_report(path: Path) -> dict[str, object]:
             "hidden_count": 0,
             "hidden": [],
         },
+        "typography": summarize_typography({}, include_unresolved=True),
         "fonts": {
             "theme": {},
             "declared": {},
@@ -147,6 +154,10 @@ def _empty_report(path: Path) -> dict[str, object]:
                 "timing_slides": [],
                 "object_animation_slides": [],
                 "audio_timing_slides": [],
+                "total_clicks": 0,
+                "total_targets": 0,
+                "effect_count": 0,
+                "per_slide": [],
             },
         },
         "errors": [],
@@ -389,12 +400,50 @@ def _unsafe_font_faces(faces: list[str]) -> list[str]:
     return unsafe
 
 
-def _motion_and_hidden_summary(
+def _animation_metrics(root: ET.Element, index: int) -> dict[str, int]:
+    """Count slide-local targets and clicks in just one active timing branch."""
+    if root.find("p:timing", NS) is None and root.find(".//p:timing", NS) is not None:
+        root = _select_supported_timing_branch(root)
+    targets = {node.attrib["spid"] for node in root.iterfind("p:timing//p:spTgt[@spid]", NS)}
+    clicks = len(root.findall('p:timing//p:cTn[@nodeType="clickEffect"]', NS))
+    # Count compound presets once, plus any standalone behaviors.
+    presets = root.findall("p:timing//p:cTn[@presetClass]", NS)
+    standalone = set(root.iterfind("p:timing//p:cBhvr", NS))
+    for preset in presets:
+        standalone.difference_update(preset.iterfind(".//p:cBhvr", NS))
+    effects = len(presets) + len(standalone)
+    return {"slide": index, "clicks": clicks, "targets": len(targets), "effects": effects}
+
+
+def _animation_advisories(motion: dict, slide_count: int, advisories: list[dict[str, object]]) -> None:
+    animations = motion["object_animations"]
+    metrics = animations["per_slide"]
+    total_clicks = animations["total_clicks"]
+    overloaded = [row["slide"] for row in metrics if row["clicks"] > 8]
+    if overloaded or total_clicks > 2.5 * slide_count:
+        advisories.append(_issue(
+            "animation_click_overload",
+            f"{total_clicks} click effects across {slide_count} slides. "
+            "Review slides with more than 8 clicks or decks averaging over 2.5 clicks per slide.",
+            slides=overloaded or [row["slide"] for row in metrics if row["clicks"]],
+            total_clicks=total_clicks,
+        ))
+    fragmented = [row["slide"] for row in metrics if row["targets"] > 30]
+    if fragmented:
+        advisories.append(_issue(
+            "animation_target_fragmentation",
+            "More than 30 distinct animation targets on a slide. Check whether related shapes can animate together.",
+            slides=fragmented, total_targets=animations["total_targets"],
+        ))
+
+
+def _slide_summary(
     path: Path,
     errors: list[dict[str, object]],
     pdf_slides: list[ET.Element] | None = None,
-) -> tuple[int, list[dict[str, object]], dict[str, object]]:
+) -> tuple[int, list[dict[str, object]], dict, dict]:
     hidden: list[dict[str, object]] = []
+    typography = {}
     transition_carriers: list[int] = []
     visual_transitions: list[int] = []
     timed_advances: list[int] = []
@@ -402,6 +451,7 @@ def _motion_and_hidden_summary(
     timing_slides: list[int] = []
     object_animation_slides: list[int] = []
     audio_timing_slides: list[int] = []
+    metrics: list[dict[str, int]] = []
     slide_count = 0
 
     try:
@@ -466,6 +516,13 @@ def _motion_and_hidden_summary(
                             "part": slide.part.path,
                         }
                     )
+                else:
+                    try:
+                        typography[slide.index] = slide_typography(slide, package.presentation.xml)
+                    except (ValueError, LookupError, ArithmeticError, RuntimeError, ET.ParseError):
+                        # An unreadable style or deeply nested shape tree must not
+                        # turn optional metrics into a slide_inventory_failed finding.
+                        pass
 
                 slide_xml = package.zip.read(slide.part.path)
                 transition_problems = validate_slide_transition_xml(slide_xml)
@@ -527,7 +584,8 @@ def _motion_and_hidden_summary(
                     )
                     has_object_animation = False
 
-                root = ET.fromstring(slide_xml)
+                root = slide.part.xml
+                metrics.append(_animation_metrics(root, slide.index))
                 has_timing = any(
                     node.tag == f"{{{PRESENTATION_NS}}}timing"
                     for node in root
@@ -575,7 +633,7 @@ def _motion_and_hidden_summary(
             )
         )
 
-    return slide_count, hidden, {
+    motion = {
         "transitions": {
             "carrier_slide_count": len(transition_carriers),
             "visual_effect_slide_count": len(visual_transitions),
@@ -592,8 +650,13 @@ def _motion_and_hidden_summary(
             "timing_slides": timing_slides,
             "object_animation_slides": object_animation_slides,
             "audio_timing_slides": audio_timing_slides,
+            "total_clicks": sum(row["clicks"] for row in metrics),
+            "total_targets": sum(row["targets"] for row in metrics),
+            "effect_count": sum(row["effects"] for row in metrics),
+            "per_slide": metrics,
         },
     }
+    return slide_count, hidden, motion, summarize_typography(typography, include_unresolved=True)
 
 
 def _deduplicate_issues(
@@ -610,7 +673,9 @@ def _deduplicate_issues(
     return output
 
 
-def audit_pptx_delivery(path: str | Path, *, pdf: str | Path | None = None) -> dict[str, object]:
+def audit_pptx_delivery(
+    path: str | Path, *, pdf: str | Path | None = None, odp: str | Path | None = None,
+) -> dict[str, object]:
     """Return a JSON-safe, read-only delivery audit for one PPTX file."""
     pptx_path = Path(path).expanduser().resolve()
     report = _empty_report(pptx_path)
@@ -989,7 +1054,11 @@ def audit_pptx_delivery(path: str | Path, *, pdf: str | Path | None = None) -> d
             )
 
     pdf_slides = [] if pdf is not None else None
-    slide_count, hidden_slides, motion = _motion_and_hidden_summary(pptx_path, errors, pdf_slides)
+    slide_count, hidden_slides, motion, typography = _slide_summary(pptx_path, errors, pdf_slides)
+    report["typography"] = typography
+    _animation_advisories(motion, slide_count, advisories)
+    if odp is not None:
+        report["odp"] = check_odp(Path(odp).expanduser(), slide_count, motion, errors, advisories)
     if pdf is not None and pdf_slides is not None:
         if len(pdf_slides) == slide_count:
             check_pdf(Path(pdf).expanduser(), pdf_slides, errors, advisories)
@@ -1046,6 +1115,46 @@ def audit_pptx_delivery(path: str | Path, *, pdf: str | Path | None = None) -> d
     return report
 
 
+def _input_hashes(inputs: dict[str, Path]) -> dict[str, str | None]:
+    """Keep failed checks reportable even when an input is missing or unreadable."""
+    hashes = {}
+    for name, path in inputs.items():
+        try:
+            digest = file_sha256(path) if path.is_file() else None
+        except OSError:
+            digest = None
+        hashes[name] = digest
+    return hashes
+
+
+def _write_receipt(
+    target: Path, inputs: dict[str, Path], hashes: dict, summary: dict,
+) -> None:
+    """Bind the compact check result to inputs that stayed stable during the audit."""
+    destination = target.parent.resolve() / target.name
+    if any(path.resolve() == destination for path in inputs.values()):
+        raise ValueError("Choose a --receipt-out path separate from all checked files.")
+    if hashes != _input_hashes(inputs) or (
+        hashes["pptx"] is None and summary["status"] != "failed"
+    ):
+        raise ValueError("Delivery inputs changed or became unreadable. Run the check again.")
+    checks = summary["checks"]
+    write_atomic_json(target, {
+        "schema_version": 1,
+        "pptx_path": str(inputs["pptx"].resolve()),
+        "pptx_sha256": hashes["pptx"],
+        "pdf_sha256": hashes.get("pdf"),
+        "odp_sha256": hashes.get("odp"),
+        "status": summary["status"],
+        "blocking_count": summary["blocking_count"],
+        "warning_count": summary["warning_count"],
+        "pdf_checked": checks["pdf"]["status"] != "skipped",
+        "odp_checked": "odp" in checks and checks["odp"]["status"] != "skipped",
+        "typography": summary["typography"],
+        "checked_at": utc_timestamp(),
+    })
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Inspect a finished PPTX for delivery risks without modifying it.",
@@ -1054,17 +1163,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("pptx", help="Finished .pptx file to inspect")
     parser.add_argument("--json", action="store_true", help="Print a compact JSON summary with issue counts")
     parser.add_argument("--pdf", type=Path, help="Check a rendered PDF against the slide roster and text")
+    parser.add_argument("--odp", type=Path, help="Check an Impress ODP round trip for lost transitions and animations")
+    parser.add_argument("--receipt-out", type=Path, help="Atomically write a compact JSON receipt with input hashes")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = audit_pptx_delivery(args.pptx, pdf=args.pdf)
+    if args.receipt_out is not None:
+        inputs = {
+            name: Path(path).expanduser()
+            for name, path in (("pptx", args.pptx), ("pdf", args.pdf), ("odp", args.odp))
+            if path is not None
+        }
+        hashes = _input_hashes(inputs)
+    report = audit_pptx_delivery(args.pptx, pdf=args.pdf, odp=args.odp)
+    if args.json or args.receipt_out is not None:
+        summary = compact_report(report, pdf_requested=args.pdf is not None, odp_requested=args.odp is not None)
     if args.json:
-        summary = compact_report(report, pdf_requested=args.pdf is not None)
         print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     else:
+        # Keep the full report on stdout parseable as JSON.
+        print(format_typography(report["typography"]), file=sys.stderr)
         print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.receipt_out is not None:
+        try:
+            _write_receipt(args.receipt_out.expanduser(), inputs, hashes, summary)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot write delivery receipt {args.receipt_out}: {exc}", file=sys.stderr)
+            return 1
     return 1 if report["status"] == "failed" else 0
 
 
